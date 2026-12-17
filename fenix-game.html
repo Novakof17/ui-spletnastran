@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="sl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fenix: Pot domov</title>
+<style>
+  :root { color-scheme: dark; --gold:#ffd36b; --fire:#ff753c; --ink:#171624; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; width:100%; height:100%; overflow:hidden; background:#14131d; font-family: "Trebuchet MS", system-ui, sans-serif; }
+  body { display:grid; place-items:center; }
+  #shell { position:relative; width:min(100vw,177.7778vh); height:min(100vh,56.25vw); background:#241e2a; box-shadow:0 0 70px #08070dbb; }
+  canvas { display:block; width:100%; height:100%; }
+  #help { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); color:#f8e9d2a8; font-size:12px; letter-spacing:.03em; pointer-events:none; text-shadow:0 2px 3px #000; white-space:nowrap; }
+  @media(max-width:700px) { #help { font-size:9px; bottom:4px; } }
+</style>
+</head>
+<body>
+<div id="shell"><canvas id="game" width="960" height="540" aria-label="Igra Fenix: Pot domov"></canvas><div id="help">W / S ali ↑ / ↓: višina · SHIFT: dash · M: zemljevid · ESC: premor</div></div>
+<script>
+(() => {
+  'use strict';
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const W = 960, H = 540;
+  const asset = name => 'assets/' + name;
+  const mapArt = new Image(); mapArt.src = asset('level-map.png');
+  const phoenixSprite = new Image(); phoenixSprite.src = asset('fenix-flight-sprite.png');
+  const levels = [
+    {name:'Goreči gozd', subtitle:'Med drevesi ognja', sky:['#372b43','#b9503e'], ground:'#342c35', accent:'#ff753c', kind:'forest'},
+    {name:'Pot čez lavo', subtitle:'Skalovje nad žarečo reko', sky:['#29283c','#bd4d35'], ground:'#302b36', accent:'#ff9c36', kind:'lava'},
+    {name:'Vulkansko pogorje', subtitle:'Vroči vetrovi in leteče skale', sky:['#29283d','#ad5148'], ground:'#302b36', accent:'#ff6a30', kind:'volcano'},
+    {name:'Starodavne ruševine', subtitle:'Prehod skozi izgubljeni tempelj', sky:['#302a3d','#ab5744'], ground:'#343039', accent:'#ffc05a', kind:'ruins'},
+    {name:'Gorski greben', subtitle:'Zadnji let do družine', sky:['#332744','#e07a49'], ground:'#37303b', accent:'#ffd56e', kind:'ridge'}
+  ];
+  const levelArt = [
+    'level-1-burning-forest.png', 'level-2-lava-canyon.png', 'level-3-volcanic-range.png',
+    'level-4-ancient-ruins.png', 'level-5-family-ridge.png'
+  ].map(name => { const img = new Image(); img.src = asset(name); return img; });
+  const keys = new Set();
+  const state = {
+    screen:'map', selected:0, unlocked:1, level:0, worldW:3300, cam:0,
+    player:{x:105,y:270,vy:0,health:3,heal:0,dashBonus:0,dashLeft:0,dashCooldown:0,hitTimer:0,face:1},
+    sparks:[], rocks:[], pits:[], checkpoint:{x:105,y:270,active:false},
+    elapsed:0, last:0, message:'Izberi prvi level in pomagaj Feniksu najti družino.', messageTime:5,
+    pauseFrom:'playing', completed:false, stars:[], particles:[]
+  };
+  for(let i=0;i<70;i++) state.stars.push({x:(i*173)%W,y:(i*67)%300,r:0.5+(i%3)*0.45,a:.12+(i%5)*.07});
+
+  function resize(){
+    const dpr=Math.min(window.devicePixelRatio||1,2);
+    canvas.width=Math.round(W*dpr); canvas.height=Math.round(H*dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    ctx.imageSmoothingEnabled=true;
+    ctx.imageSmoothingQuality='high';
+  }
+  window.addEventListener('resize',resize); resize();
+  function say(text,seconds=2){state.message=text;state.messageTime=seconds;}
+  function startLevel(i){
+    if(i<0||i>=state.unlocked)return;
+    state.level=i; state.worldW=3200+i*220; state.cam=0; state.screen='playing'; state.completed=false;
+    const p=state.player; p.x=105;p.y=270;p.vy=0;p.health=3;p.heal=0;p.dashBonus=0;p.dashLeft=0;p.dashCooldown=0;p.hitTimer=1.2;p.face=1;
+    state.checkpoint={x:105,y:270,active:false};
+    const n=13+i*2; state.rocks=[]; state.sparks=[]; state.pits=[]; state.particles=[];
+    for(let k=0;k<n;k++){
+      const x=390+k*((state.worldW-600)/(n-1));
+      const y=95+((k*127+i*79)%310);
+      state.rocks.push({x,y,base:y,amp:14+i*4,phase:k*1.73+i,r:17+(i>2?2:0),spin:k*.7});
+    }
+    for(let k=0;k<19+i*2;k++){
+      const x=235+k*((state.worldW-430)/(18+i*2));
+      const y=100+((k*83+i*51)%340);
+      state.sparks.push({x,y,phase:k*.9,taken:false});
+    }
+    if(i>0){for(let k=0;k<3+i;k++){const x=650+k*((state.worldW-1150)/(2+i));state.pits.push({x,w:92+i*9});}}
+    say('Level '+(i+1)+': '+levels[i].name,2.4);
+  }
+  function mapBack(){state.screen='map';state.selected=Math.min(state.level,state.unlocked-1);say('Izberi odklenjen level.',2);}
+
+  function keyDown(e){
+    const k=e.key.toLowerCase();
+    if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k))e.preventDefault();
+    if(!keys.has(k)){
+      if(state.screen==='map'){
+        if(k>='1'&&k<='5'){const i=Number(k)-1;if(i<state.unlocked)startLevel(i);}
+        if(k==='enter')startLevel(state.selected);
+        if(k==='arrowleft'||k==='a')state.selected=Math.max(0,state.selected-1);
+        if(k==='arrowright'||k==='d')state.selected=Math.min(state.unlocked-1,state.selected+1);
+      }else if(state.screen==='playing'){
+        if(k==='shift')beginDash();
+        if(k==='m')mapBack();
+        if(k==='escape'){state.pauseFrom='playing';state.screen='pause';}
+      }else if(state.screen==='pause'){
+        if(k==='escape'||k==='enter')state.screen='playing';
+        if(k==='m')mapBack();
+      }else if(state.screen==='ending'){
+        if(k==='enter'||k==='m')mapBack();
+      }else if(state.screen==='leveldone'){
+        if(k==='enter'||k===' ')state.screen='map';
+      }
+    }
+    keys.add(k);
+  }
+  function keyUp(e){keys.delete(e.key.toLowerCase());}
+  window.addEventListener('keydown',keyDown);window.addEventListener('keyup',keyUp);
+  window.addEventListener('blur',()=>keys.clear());
+  const mapNodes = [{x:105,y:263},{x:268,y:298},{x:460,y:266},{x:647,y:254},{x:843,y:214}];
+  canvas.addEventListener('click',e=>{
+    if(state.screen==='leveldone'){state.screen='map';return;}
+    if(state.screen!=='map')return;
+    const r=canvas.getBoundingClientRect(),x=(e.clientX-r.left)*W/r.width,y=(e.clientY-r.top)*H/r.height;
+    let best=-1,bestD=48;
+    mapNodes.forEach((n,i)=>{const d=Math.hypot(x-n.x,y-n.y);if(d<bestD){bestD=d;best=i;}});
+    if(best>=0){state.selected=best;if(best<state.unlocked)startLevel(best);else say('Ta level bo odklenjen, ko opraviš prejšnji.',2);}
+  });
+
+  function beginDash(){
+    const p=state.player;
+    if(state.screen!=='playing'||p.dashCooldown>0||p.dashLeft>0)return;
+    p.dashLeft=.28+Math.min(.20,p.dashBonus*.025);p.dashCooldown=1.35;p.dashBonus=0;
+    burst(p.x,p.y,'#ffd56e',12);say('Plamenski sunek!',.8);
+  }
+  function burst(x,y,color,count){for(let i=0;i<count;i++)state.particles.push({x,y,vx:-40-Math.random()*130,vy:(Math.random()-.5)*140,life:.25+Math.random()*.4,color,r:2+Math.random()*4});}
+  function collectSpark(){
+    const p=state.player;
+    if(p.health<3){p.heal++;if(p.heal>=5){p.health++;p.heal=0;say('Pet iskric ti je povrnilo eno točko zdravja.',1.8);burst(p.x,p.y,'#fff1a0',18);}else say('Iskrica: '+p.heal+' / 5 za zdravljenje.',.75);}
+    else {p.dashBonus=Math.min(8,p.dashBonus+1);say('Iskrica bo podaljšala naslednji dash.',.8);}
+  }
+  function takeHit(){
+    const p=state.player;if(p.hitTimer>0)return;
+    p.health--;p.hitTimer=1.15;burst(p.x,p.y,'#ff6947',16);
+    if(p.health<=0){p.health=3;p.heal=0;p.dashBonus=0;p.dashLeft=0;p.x=state.checkpoint.x;p.y=state.checkpoint.y;p.hitTimer=1.4;say('Fenix se je ponovno rodil pri zadnjem checkpointu.',2.4);}
+    else say('Zadetek! Zdravje: '+p.health+' / 3.',1.3);
+  }
+  function distanceToSegment(px,py,x1,y1,x2,y2){
+    const dx=x2-x1,dy=y2-y1,len=dx*dx+dy*dy;
+    const t=len?Math.max(0,Math.min(1,((px-x1)*dx+(py-y1)*dy)/len)):0;
+    return Math.hypot(px-(x1+t*dx),py-(y1+t*dy));
+  }
+  function rockHitsPhoenix(rx,ry,rockRadius,p){
+    // Ožji hitboxi sledijo telesu in notranjim delom kril, repu ter nogam.
+    const zones=[
+      [-12,-3,31,6,12],
+      [-8,-8,-59,-30,5],[-57,-29,-82,-43,3],
+      [22,-8,64,-28,5],[62,-27,84,-42,3],
+      [-16,7,-63,34,6],[-1,18,4,42,4],[17,17,24,41,4]
+    ];
+    return zones.some(([x1,y1,x2,y2,thickness])=>
+      distanceToSegment(rx,ry,p.x+x1,p.y+y1,p.x+x2,p.y+y2)<=rockRadius+thickness);
+  }
+  function finishLevel(){
+    if(state.completed)return;state.completed=true;
+    if(state.level===4){state.screen='ending';return;}
+    state.unlocked=Math.max(state.unlocked,state.level+2);state.selected=state.level+1;state.screen='leveldone';
+  }
+
+  function update(dt){
+    state.elapsed+=dt;
+    if(state.screen!=='playing')return;
+    const p=state.player;
+    p.dashCooldown=Math.max(0,p.dashCooldown-dt);p.hitTimer=Math.max(0,p.hitTimer-dt);
+    const forwardSpeed=148+state.level*12;
+    if(p.dashLeft>0){p.dashLeft=Math.max(0,p.dashLeft-dt);p.x+=(forwardSpeed+520)*dt;}
+    else {
+      const up=keys.has('w')||keys.has('arrowup'),down=keys.has('s')||keys.has('arrowdown');
+      // Fenix leti naprej samodejno; igralec usmerja samo višino.
+      p.x+=forwardSpeed*dt;
+      if(up!==down)p.y+=(down?1:-1)*245*dt;
+    }
+    p.x=Math.max(35,Math.min(state.worldW-38,p.x));p.y=Math.max(82,Math.min(438,p.y));
+    if(!state.checkpoint.active&&p.x>=state.worldW*.5){state.checkpoint={x:state.worldW*.5,y:p.y,active:true};say('Checkpoint dosežen.',1.7);}
+    for(const s of state.sparks){if(!s.taken&&Math.hypot(p.x-s.x,p.y-(s.y+Math.sin(state.elapsed*2+s.phase)*7))<31){s.taken=true;collectSpark();}}
+    const Lx=p.x;
+    for(const r of state.rocks){const ry=r.base+Math.sin(state.elapsed*1.5+r.phase)*r.amp;if(rockHitsPhoenix(r.x,ry,r.r,p)){takeHit();break;}}
+    for(const pit of state.pits){if(p.x>pit.x&&p.x<pit.x+pit.w&&p.y>394){takeHit();break;}}
+    for(let i=state.particles.length-1;i>=0;i--){const a=state.particles[i];a.x+=a.vx*dt;a.y+=a.vy*dt;a.life-=dt;if(a.life<=0)state.particles.splice(i,1);}
+    state.cam=Math.max(0,Math.min(state.worldW-W,p.x-205));
+    if(p.x>=state.worldW-65)finishLevel();
+  }
+
+  function rounded(x,y,w,h,r,fill,stroke){ctx.beginPath();ctx.roundRect(x,y,w,h,r);ctx.fillStyle=fill;ctx.fill();if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();}}
+  function poly(points,fill,stroke){ctx.beginPath();ctx.moveTo(points[0][0],points[0][1]);for(let i=1;i<points.length;i++)ctx.lineTo(points[i][0],points[i][1]);ctx.closePath();ctx.fillStyle=fill;ctx.fill();if(stroke){ctx.strokeStyle=stroke;ctx.lineWidth=2;ctx.stroke();}}
+  function drawBackground(camera=0,levelIndex=0){
+    const art=levelArt[levelIndex];
+    if(art&&art.complete&&art.naturalWidth){
+      const progress=Math.max(0,Math.min(1,camera/Math.max(1,state.worldW-W)));
+      const drawW=1152,drawH=648,pan=progress*(drawW-W);
+      ctx.drawImage(art,-pan,-54,drawW,drawH);
+      // Ugasnjen zrak in počasi premikajoči se dim po izbruhu vulkana.
+      const shade=ctx.createLinearGradient(0,0,0,H);
+      shade.addColorStop(0,'rgba(15,14,24,.34)');
+      shade.addColorStop(.58,'rgba(20,17,26,.22)');
+      shade.addColorStop(1,'rgba(12,12,20,.36)');
+      ctx.fillStyle=shade;ctx.fillRect(0,0,W,H);
+      drawEruptionSmoke(camera);
+      return;
+    }
+    const L=levels[levelIndex],gr=ctx.createLinearGradient(0,0,0,H);gr.addColorStop(0,L.sky[0]);gr.addColorStop(.7,L.sky[1]);gr.addColorStop(1,'#482b35');ctx.fillStyle=gr;ctx.fillRect(0,0,W,H);
+    for(const s of state.stars){ctx.globalAlpha=s.a;ctx.fillStyle='#ffe2a1';ctx.beginPath();ctx.arc((s.x-camera*.08+W*3)%W,s.y,s.r,0,Math.PI*2);ctx.fill();}ctx.globalAlpha=1;
+    // Smoky clouds
+    for(let i=0;i<7;i++){const x=((i*190-camera*.12)%(W+220)+W+220)%(W+220)-100;ctx.fillStyle='rgba(40,34,48,.24)';ctx.beginPath();ctx.ellipse(x,95+(i%3)*42,110,24,0,0,Math.PI*2);ctx.ellipse(x+45,85+(i%3)*42,76,30,0,0,Math.PI*2);ctx.fill();}
+    // Layered mountain silhouettes
+    for(let layer=0;layer<3;layer++){
+      const base=365+layer*37,off=camera*(.08+layer*.09),step=210-layer*27;
+      ctx.fillStyle=['#494052','#3e3542','#332d39'][layer];ctx.beginPath();ctx.moveTo(0,H);ctx.lineTo(0,base);
+      for(let x=-step;x<W+step;x+=step){const q=x-((off%step)+step)%step;ctx.lineTo(q+step*.45,base-85-((Math.floor((x+off)/step)*37)%70));ctx.lineTo(q+step,base);}
+      ctx.lineTo(W,H);ctx.closePath();ctx.fill();
+    }
+    // Distant lava streams and ruins
+    ctx.strokeStyle='rgba(255,111,39,.63)';ctx.lineWidth=4;ctx.beginPath();for(let i=0;i<4;i++){const x=((i*270-camera*.2)%(W+300)+W+300)%(W+300)-100;ctx.moveTo(x,398);ctx.bezierCurveTo(x+30,426,x-25,443,x+38,470);}ctx.stroke();
+    if(L.kind==='forest'){
+      for(let i=0;i<10;i++){const x=((i*135-camera*.36)%(W+180)+W+180)%(W+180)-80;ctx.fillStyle='#33272f';ctx.fillRect(x-5,340,10,135);for(let j=0;j<3;j++){poly([[x,250+j*35],[x-44+j*4,355+j*14],[x+42-j*4,355+j*14]],j===1?'#8f392e':'#6d332f');}ctx.fillStyle='#ff8b38';ctx.beginPath();ctx.arc(x+14,280,4,0,7);ctx.fill();}
+    }else if(L.kind==='ruins'){
+      for(let i=0;i<8;i++){const x=((i*148-camera*.28)%(W+160)+W+160)%(W+160)-70;ctx.fillStyle='#71605f';ctx.fillRect(x,350,18,125);ctx.fillRect(x-8,342,34,13);ctx.fillStyle='rgba(255,177,70,.6)';ctx.fillRect(x+5,380,4,34);}
+    }else if(L.kind==='volcano'||L.kind==='ridge'){
+      ctx.save();ctx.translate(W*.67-camera*.06,0);poly([[0,386],[115,150],[230,386]],'#473b48');poly([[76,230],[115,150],[153,230],[132,214],[115,229],[99,209]],'#f27638');ctx.restore();
+    }
+    // Ground
+    ctx.fillStyle='#312b35';ctx.fillRect(0,472,W,68);ctx.fillStyle='#9b563b';ctx.fillRect(0,472,W,8);ctx.fillStyle='#d7793c';ctx.fillRect(0,478,W,3);
+    for(let i=0;i<5;i++){const x=((i*255-camera*.25)%(W+200)+W+200)%(W+200)-80;ctx.fillStyle='rgba(255,100,35,.28)';ctx.beginPath();ctx.moveTo(x,482);ctx.lineTo(x+26,540);ctx.lineTo(x-20,540);ctx.closePath();ctx.fill();}
+    if(L.kind==='lava'||L.kind==='volcano'||L.kind==='ridge'){
+      for(let x=-(camera*.35%330);x<W;x+=330){ctx.fillStyle='#f06a2d';ctx.beginPath();ctx.moveTo(x,474);ctx.lineTo(x+64,474);ctx.lineTo(x+108,540);ctx.lineTo(x-20,540);ctx.closePath();ctx.fill();ctx.fillStyle='#ffc04c';ctx.fillRect(x+14,480,26,4);}
+    }
+  }
+  function drawEruptionSmoke(camera=0){
+    ctx.save();
+    for(let i=0;i<8;i++){
+      const span=W+300, drift=state.elapsed*(7+i%3*3)+camera*(.018+i%2*.012);
+      const x=((i*163-drift+span*4)%span)-130;
+      const y=76+(i*71)%340;
+      const rx=94+(i%3)*31, ry=25+(i%2)*17;
+      const g=ctx.createRadialGradient(x,y,ry*.12,x,y,rx);
+      g.addColorStop(0,'rgba(43,39,47,.23)');
+      g.addColorStop(.58,'rgba(35,33,42,.14)');
+      g.addColorStop(1,'rgba(31,30,39,0)');
+      ctx.fillStyle=g;ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,Math.PI*2);ctx.fill();
+      ctx.beginPath();ctx.ellipse(x+rx*.48,y-ry*.25,rx*.47,ry*.8,0,0,Math.PI*2);ctx.fill();
+    }
+    ctx.restore();
+  }
+  function drawFireRock(x,y,r,spin){
+    ctx.save();ctx.translate(x,y);ctx.rotate(spin);
+    // Ognjeni rep za kamnom, usmerjen nazaj glede na Feniksov let.
+    ctx.shadowBlur=15;ctx.shadowColor='#ff572a';
+    ctx.fillStyle='#d94325';ctx.beginPath();
+    ctx.moveTo(-r*.45,-r*.48);ctx.lineTo(-r*1.8,-r*.9);ctx.lineTo(-r*1.35,-r*.24);
+    ctx.lineTo(-r*2.15,r*.02);ctx.lineTo(-r*1.25,r*.35);ctx.lineTo(-r*1.62,r*.86);
+    ctx.lineTo(-r*.38,r*.56);ctx.closePath();ctx.fill();
+    ctx.fillStyle='#ff9b32';ctx.beginPath();
+    ctx.moveTo(-r*.45,-r*.26);ctx.lineTo(-r*1.36,-r*.56);ctx.lineTo(-r*.98,-r*.08);
+    ctx.lineTo(-r*1.48,r*.11);ctx.lineTo(-r*.86,r*.3);ctx.lineTo(-r*1.02,r*.57);
+    ctx.lineTo(-r*.3,r*.35);ctx.closePath();ctx.fill();
+    ctx.fillStyle='#ffe07a';ctx.beginPath();ctx.moveTo(-r*.48,-r*.08);
+    ctx.lineTo(-r*.95,-r*.22);ctx.lineTo(-r*.7,r*.01);ctx.lineTo(-r*.98,r*.13);
+    ctx.lineTo(-r*.5,r*.2);ctx.closePath();ctx.fill();
+
+    // Nepravilna, temna kamnita sredica z ognjenim robnim žarom.
+    const shape=[[0,-1.05],[.62,-.91],[1.02,-.35],[.88,.42],[.4,.98],[-.38,1.02],[-.96,.55],[-1,-.18],[-.58,-.87]];
+    ctx.shadowBlur=17;ctx.shadowColor='#ff632e';ctx.fillStyle='#ed5429';ctx.strokeStyle='#552b2a';ctx.lineWidth=2;
+    ctx.beginPath();shape.forEach(([a,b],i)=>{const px=a*r,py=b*r;if(i===0)ctx.moveTo(px,py);else ctx.lineTo(px,py);});ctx.closePath();ctx.fill();ctx.stroke();
+    ctx.shadowBlur=0;
+    ctx.fillStyle='#49343a';ctx.beginPath();ctx.moveTo(-r*.57,-r*.47);ctx.lineTo(-r*.02,-r*.82);ctx.lineTo(r*.62,-r*.57);
+    ctx.lineTo(r*.79,r*.12);ctx.lineTo(r*.28,r*.76);ctx.lineTo(-r*.43,r*.7);ctx.lineTo(-r*.79,r*.12);ctx.closePath();ctx.fill();
+    // Žareče razpoke, ki razbijejo gladko obliko krogle.
+    ctx.lineCap='round';ctx.lineJoin='round';ctx.strokeStyle='#ff762f';ctx.lineWidth=Math.max(1.5,r*.11);
+    ctx.shadowBlur=9;ctx.shadowColor='#ff5429';ctx.beginPath();ctx.moveTo(-r*.56,-r*.43);ctx.lineTo(-r*.18,-r*.13);ctx.lineTo(-r*.34,r*.23);ctx.lineTo(-r*.08,r*.55);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(r*.02,-r*.8);ctx.lineTo(r*.21,-r*.43);ctx.lineTo(r*.59,-r*.26);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(r*.78,r*.1);ctx.lineTo(r*.38,r*.24);ctx.lineTo(r*.21,r*.63);ctx.stroke();
+    ctx.restore();
+  }
+  function drawSpark(x,y,t){ctx.save();ctx.translate(x,y);ctx.rotate(t);ctx.shadowBlur=16;ctx.shadowColor='#ffe178';ctx.fillStyle='#fff0a1';ctx.beginPath();ctx.moveTo(0,-11);ctx.lineTo(4,-4);ctx.lineTo(11,0);ctx.lineTo(4,4);ctx.lineTo(0,11);ctx.lineTo(-4,4);ctx.lineTo(-11,0);ctx.lineTo(-4,-4);ctx.closePath();ctx.fill();ctx.restore();}
+  function drawPhoenix(x,y,t,dashing,blink){
+    if(blink&&Math.floor(t*13)%2===0)return;
+    if(phoenixSprite.complete&&phoenixSprite.naturalWidth){
+      if(dashing){ctx.save();ctx.shadowBlur=22;ctx.shadowColor='#ffad3d';for(let i=0;i<3;i++){ctx.strokeStyle='rgba(255,190,75,'+(0.75-i*.18)+')';ctx.lineWidth=4-i;ctx.beginPath();ctx.moveTo(x-89-i*9,y-23+i*22);ctx.lineTo(x-133-i*13,y-23+i*22);ctx.stroke();}ctx.restore();}
+      // Risanje v visoki gostoti slikovnih pik ohrani drobne detajle perja.
+      ctx.save();ctx.translate(0,Math.sin(t*5)*2);ctx.drawImage(phoenixSprite,x-108,y-54,216,108);ctx.restore();return;
+    }
+    ctx.save();ctx.translate(x,y);if(dashing){ctx.shadowBlur=19;ctx.shadowColor='#ffb440';}
+    const outline='#542521',red='#d82e2d',orange='#ff702e',gold='#ffd34d';
+    // Flame tail
+    poly([[-17,4],[-57,-17],[-43,1],[-92,-3],[-55,13],[-84,31],[-42,25],[-25,36]],orange,outline);
+    poly([[-20,8],[-59,-6],[-42,8],[-71,13],[-45,17],[-57,29],[-27,24]],gold,'#c24a27');
+    // Far wing and layered long feathers
+    poly([[-8,-10],[-35,-48],[-72,-72],[-55,-39],[-96,-48],[-57,-23],[-87,-15],[-34,2]],red,outline);
+    for(let i=0;i<4;i++)poly([[-30-i*2,-23+i*9],[-64-i*4,-48+i*11],[-47-i*3,-23+i*9]],i%2?orange:'#f54832','#872a28');
+    // Body, belly and near wing
+    ctx.fillStyle=red;ctx.strokeStyle=outline;ctx.lineWidth=3;ctx.beginPath();ctx.ellipse(0,3,31,20,-.16,0,Math.PI*2);ctx.fill();ctx.stroke();
+    poly([[-5,-4],[-38,-20],[-76,-22],[-47,-6],[-80,1],[-42,8],[-63,26],[-23,22],[2,13]],orange,outline);
+    for(let i=0;i<4;i++)poly([[-24-i*2,-7+i*8],[-59-i*3,-17+i*9],[-45-i*2,-3+i*8]],i%2?gold:'#f04a31','#9b3028');
+    // Neck and head
+    ctx.strokeStyle=orange;ctx.lineWidth=14;ctx.beginPath();ctx.moveTo(13,-6);ctx.quadraticCurveTo(23,-22,27,-40);ctx.stroke();
+    ctx.strokeStyle=gold;ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(18,-11);ctx.quadraticCurveTo(27,-25,28,-39);ctx.stroke();
+    ctx.fillStyle=red;ctx.strokeStyle=outline;ctx.lineWidth=2.5;ctx.beginPath();ctx.ellipse(31,-44,17,13,-.1,0,Math.PI*2);ctx.fill();ctx.stroke();
+    poly([[42,-46],[69,-39],[43,-35]],gold,outline);
+    // Flame crest swept back
+    poly([[23,-52],[2,-78],[28,-66],[31,-91],[41,-65],[56,-78],[48,-51]],orange,outline);
+    poly([[30,-58],[20,-75],[35,-62],[42,-78],[44,-56]],gold,'#c24727');
+    // Bright eye
+    ctx.fillStyle='#fff7bd';ctx.shadowBlur=8;ctx.shadowColor='#fff1a3';ctx.beginPath();ctx.ellipse(37,-47,4.4,3.8,0,0,Math.PI*2);ctx.fill();ctx.shadowBlur=0;ctx.fillStyle='#412426';ctx.beginPath();ctx.arc(38,-47,1.5,0,7);ctx.fill();
+    // Legs and talons
+    ctx.strokeStyle=red;ctx.lineWidth=4;ctx.beginPath();ctx.moveTo(-2,17);ctx.lineTo(-6,35);ctx.moveTo(16,16);ctx.lineTo(19,34);ctx.stroke();
+    ctx.strokeStyle=gold;ctx.lineWidth=2.5;ctx.beginPath();ctx.moveTo(-6,35);ctx.lineTo(-16,39);ctx.moveTo(-6,35);ctx.lineTo(-2,42);ctx.moveTo(19,34);ctx.lineTo(10,38);ctx.moveTo(19,34);ctx.lineTo(25,41);ctx.stroke();
+    if(dashing){ctx.shadowBlur=14;ctx.shadowColor='#ff8b38';ctx.strokeStyle='#ffb84a';ctx.lineWidth=4;for(let i=0;i<3;i++){ctx.beginPath();ctx.moveTo(-75,-23+i*20);ctx.lineTo(-118,-23+i*20);ctx.stroke();}}
+    ctx.restore();
+  }
+  function drawCheckpoint(x,y,active){ctx.save();ctx.strokeStyle=active?'#ffe18a':'#aa7e52';ctx.lineWidth=3;ctx.shadowBlur=active?17:0;ctx.shadowColor='#ffd15c';ctx.beginPath();ctx.arc(x,y,22,0,Math.PI*2);ctx.stroke();ctx.fillStyle=active?'#ffe18a':'#b18a62';ctx.font='bold 17px Trebuchet MS';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText('C',x,y);ctx.restore();}
+  function drawHud(){
+    const p=state.player,L=levels[state.level];
+    ctx.fillStyle='rgba(18,16,27,.82)';ctx.fillRect(0,0,W,58);
+    ctx.fillStyle='#ffe3b5';ctx.font='bold 18px Trebuchet MS';ctx.textAlign='left';ctx.fillText('FENIX  /  '+(state.level+1)+' · '+L.name,20,25);
+    ctx.font='14px Trebuchet MS';ctx.fillStyle='#e9d8c8';ctx.fillText(L.subtitle,20,45);
+    ctx.fillStyle='#ffb19a';ctx.font='bold 17px Trebuchet MS';ctx.fillText('ZDRAVJE',386,24);
+    for(let i=0;i<3;i++){ctx.fillStyle=i<p.health?'#ff604c':'#59434b';ctx.beginPath();ctx.arc(471+i*24,20,8,0,7);ctx.fill();ctx.fillRect(465+i*24,19,12,10);}
+    const resource=p.health<3?('ISKRE ZA ZDRAVJE '+p.heal+'/5'):('DASH BONUS +'+p.dashBonus);
+    ctx.fillStyle='#ffe39b';ctx.font='bold 13px Trebuchet MS';ctx.fillText(resource,386,45);
+    const dashReady=1-Math.min(1,p.dashCooldown/1.35);
+    rounded(695,14,88,10,5,'#51404a');rounded(695,14,88*dashReady,10,5,p.dashCooldown>0?'#d36b3f':'#ffd36b');
+    ctx.fillStyle='#e9d8c8';ctx.font='11px Trebuchet MS';ctx.fillText(p.dashCooldown>0?'DASH OHLADITEV':'DASH PRIPRAVLJEN',695,42);
+    const prog=Math.max(0,Math.min(1,p.x/state.worldW));rounded(815,14,118,10,5,'#51404a');rounded(815,14,118*prog,10,5,'#ffad4c');
+    ctx.fillStyle='#e9d8c8';ctx.font='11px Trebuchet MS';ctx.fillText('POT DO DRUŽINE',815,42);
+  }
+  function drawGame(){
+    const p=state.player,L=levels[state.level],cam=state.cam;drawBackground(cam,state.level);
+    // Winds in later regions are shown as moving ribbons.
+    if(state.level>=2){for(let i=0;i<5;i++){const x=((i*230-state.elapsed*80-cam*.5)%(W+120)+W+120)%(W+120)-50;ctx.strokeStyle='rgba(255,220,183,.22)';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(x,160+i%3*70);ctx.bezierCurveTo(x+35,145+i%3*70,x+75,180+i%3*70,x+115,160+i%3*70);ctx.stroke();}}
+    // Ground lava gaps
+    for(const pit of state.pits){const x=pit.x-cam;if(x>-pit.w&&x<W){const grad=ctx.createLinearGradient(0,470,0,H);grad.addColorStop(0,'#ff9b37');grad.addColorStop(1,'#c63c25');ctx.fillStyle=grad;ctx.fillRect(x,470,pit.w,70);ctx.fillStyle='#ffe07a';ctx.fillRect(x+8,472,pit.w-16,4);}}
+    // Checkpoint and goal
+    const cx=state.worldW*.5-cam;if(cx>-30&&cx<W+30)drawCheckpoint(cx,418,state.checkpoint.active);
+    const gx=state.worldW-40-cam;if(gx>-50&&gx<W+50){ctx.strokeStyle='#ffd56e';ctx.lineWidth=5;ctx.beginPath();ctx.arc(gx,330,31,0,Math.PI*2);ctx.stroke();ctx.strokeStyle='#ff7e39';ctx.lineWidth=2;ctx.beginPath();ctx.arc(gx,330,22,0,Math.PI*2);ctx.stroke();ctx.fillStyle='#ffe3a2';ctx.font='bold 12px Trebuchet MS';ctx.textAlign='center';ctx.fillText('CILJ',gx,335);}
+    for(const r of state.rocks){const x=r.x-cam;if(x>-50&&x<W+50)drawFireRock(x,r.base+Math.sin(state.elapsed*1.5+r.phase)*r.amp,r.r,state.elapsed+r.spin);}
+    for(const s of state.sparks){if(!s.taken){const x=s.x-cam;if(x>-20&&x<W+20)drawSpark(x,s.y+Math.sin(state.elapsed*2+s.phase)*7,state.elapsed+s.phase);}}
+    for(const a of state.particles){ctx.globalAlpha=Math.max(0,a.life*2);ctx.fillStyle=a.color;ctx.beginPath();ctx.arc(a.x-cam,a.y,a.r,0,7);ctx.fill();}ctx.globalAlpha=1;
+    const sx=p.x-cam,blink=p.hitTimer>0&&Math.floor(state.elapsed*14)%2===0;drawPhoenix(sx,p.y,state.elapsed,p.dashLeft>0,blink);
+    drawHud();
+    if(state.messageTime>0){state.messageTime-=1/60;rounded(218,478,524,38,12,'rgba(24,18,29,.84)','rgba(255,213,110,.25)');ctx.fillStyle='#ffedcd';ctx.font='bold 14px Trebuchet MS';ctx.textAlign='center';ctx.fillText(state.message,W/2,502);}
+  }
+  function drawMap(){
+    document.getElementById('help').textContent='Klikni številko odklenjenega levela ali pritisni tipko 1–5.';
+    if(mapArt.complete&&mapArt.naturalWidth)ctx.drawImage(mapArt,0,0,W,H);
+    else {drawBackground(0,0);ctx.fillStyle='#ffe6bc';ctx.font='bold 30px Trebuchet MS';ctx.fillText('Zemljevid se nalaga ...',300,80);}
+    if(state.messageTime>0&&state.message.startsWith('Ta level')){rounded(290,480,380,36,12,'rgba(22,18,28,.82)','rgba(255,221,158,.3)');ctx.fillStyle='#ffedcd';ctx.font='bold 14px Trebuchet MS';ctx.textAlign='center';ctx.fillText(state.message,W/2,503);ctx.textAlign='left';}
+    if(state.messageTime>0)state.messageTime=Math.max(0,state.messageTime-1/60);
+  }
+  function drawOverlay(title,body,button){
+    drawGame();ctx.fillStyle='rgba(14,12,22,.68)';ctx.fillRect(0,0,W,H);
+    rounded(238,166,484,216,22,'rgba(39,29,39,.97)','rgba(255,198,103,.55)');
+    ctx.fillStyle='#ffe4b9';ctx.font='bold 30px Trebuchet MS';ctx.textAlign='center';ctx.fillText(title,W/2,220);
+    ctx.fillStyle='#e9d9c9';ctx.font='17px Trebuchet MS';ctx.fillText(body,W/2,266);
+    rounded(356,306,248,48,13,'#dc6837','#ffcf7e');ctx.fillStyle='#291e26';ctx.font='bold 16px Trebuchet MS';ctx.fillText(button,W/2,336);ctx.textAlign='left';
+  }
+  function drawEnding(){
+    drawBackground(0,4);ctx.fillStyle='rgba(34,22,37,.28)';ctx.fillRect(0,0,W,H);
+    drawPhoenix(385,326,state.elapsed,false,false);drawPhoenix(560,300,state.elapsed,false,false);drawPhoenix(666,339,state.elapsed,false,false);
+    rounded(172,70,616,100,22,'rgba(22,16,29,.78)','rgba(255,211,107,.36)');ctx.fillStyle='#ffebc5';ctx.textAlign='center';ctx.font='bold 31px Trebuchet MS';ctx.fillText('FENIX JE NAŠEL SVOJO DRUŽINO',W/2,111);ctx.font='17px Trebuchet MS';ctx.fillStyle='#e5cdb6';ctx.fillText('Skupaj odletijo iz Dežele ognja proti domu.',W/2,145);ctx.textAlign='left';
+    rounded(335,470,290,43,13,'rgba(24,18,29,.82)','rgba(255,211,107,.32)');ctx.fillStyle='#f7e4c8';ctx.textAlign='center';ctx.font='bold 14px Trebuchet MS';ctx.fillText('ENTER: zemljevid',W/2,497);ctx.textAlign='left';
+  }
+  function draw(){
+    ctx.clearRect(0,0,W,H);
+    if(state.screen==='map')drawMap();
+    else if(state.screen==='playing')drawGame();
+    else if(state.screen==='pause')drawOverlay('Premor','Fenix si za trenutek odpočije.','ENTER nadaljuj  ·  M zemljevid');
+    else if(state.screen==='leveldone')drawOverlay('Level opravljen!',levels[state.level].name+' je za Feniksom. Naslednja pot je odklenjena.','ENTER nadaljuj na zemljevid');
+    else if(state.screen==='ending')drawEnding();
+  }
+  function loop(now){if(!state.last)state.last=now;const dt=Math.min(.04,(now-state.last)/1000);state.last=now;update(dt);draw();requestAnimationFrame(loop);}
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
